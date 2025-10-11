@@ -63,8 +63,8 @@ def data_preprocessing(adata, log_transform=True, svg = 'moranI', num=3000):
         top_genes = moran_results.reindex(moran_results['z_score'].abs().sort_values(ascending=False).index).head(num)
         adata_svg = adata[:, top_genes].copy()
 
-
     return adata_svg
+
 
 # 利用空间信息构建邻域网络
 from sklearn.neighbors import kneighbors_graph
@@ -89,6 +89,7 @@ def build_spatial_network(adata, n_neighbor=6, metric='euclidean'):
     #     'params': {'n_neighbors': n_neighbor, 'metric': metric}
     # }
     return knn_adjacency
+
 
 
 def build_gene_coexpression_network(adata, threshold=0.5, method='pearson'):
@@ -121,6 +122,7 @@ def build_gene_coexpression_network(adata, threshold=0.5, method='pearson'):
     return gene_adjacency_sparse
 
 
+
 from sklearn.ensemble import IsolationForest
 def louvain_clustering(adata, n_pcs=50, resolution=1.0):
     """PCA降维、louvain算法初始聚类构建预聚类邻居网络、isolation forest删除距离较长的边"""
@@ -138,6 +140,7 @@ def louvain_clustering(adata, n_pcs=50, resolution=1.0):
     sc.tl.louvain(adata, resolution=resolution, key_added='louvain_clusters')
 
     return adata
+
 
 
 def pre_clustering_neighbor_net(adata):
@@ -163,21 +166,80 @@ def pre_clustering_neighbor_net(adata):
 
 
 
+def isolation_forest_network(adata, cluster_adjacency, contamination=0.1):
+    """使用孤立森林算法对网络进行剪枝"""
+    # 获取空间坐标
+    spatial_cor = adata.obsm['spatial']
+
+    # 计算每个细胞到簇内所有邻居的距离特征
+    # 将邻接矩阵转换成coo格式以便迭代
+    adjacency_coo = sp.coo_matrix(cluster_adjacency)
+    '''
+    矩阵的非零元素通过三个数组表示：
+    行索引row
+    列索引col
+    值data
+    '''
+
+    # 为每个细胞收集特征
+    cell_features = []
+    cell_indices = []
+
+    for cell_idx in range(adata.n_obs):
+        neighbor_indices = adjacency_coo.col[adjacency_coo == cell_idx]
+        # 定位cell_idx，从.col中提取列索引
+        if len(neighbor_indices) > 0:
+            distances = []
+            for idx in neighbor_indices:
+                # 计算欧氏距离/L2范数
+                dist = np.linalg.norm(spatial_cor[cell_idx] - spatial_cor[idx])
+                distances.append(dist)
+
+            # 计算距离统计量作为特征
+            features = [
+                np.mean(distances),  # 平均距离
+                np.std(distances),  # 距离标准差
+                np.max(distances),  # 最大距离
+                np.min(distances),  # 最小距离
+                len(distances)  # 同簇邻居数量
+            ]
+            cell_features.append(features)
+            cell_indices.append(cell_idx)
+
+    cell_features = np.array(cell_features)
 
 
+    # 使用孤立森林检测异常数据
+    """异常点通常位于树的浅层，正常点需要更多的分割才能被隔离"""
 
+    iso_forest = IsolationForest(
+        contamination=contamination,  # 预期异常值比例
+        random_state=42,
+        n_estimators=100   # 树的数量
+    )
+    # 预测异常值（-1表示异常，1表示正常）
+    outlier_labels = iso_forest.fit_predict(cell_features)
 
+    # 识别异常细胞
+    outlier_cell_indices = [cell_indices[i] for i in range(len(cell_indices)) if outlier_labels[i] == -1]
 
+    # 从网络中删除异常细胞的所有连接
+    pruned_adjacency = cluster_adjacency.copy()
+    for cell_idx in outlier_cell_indices:
+        # 找到该细胞的所有边并删除
+        neighbors = adjacency_coo.col[adjacency_coo.row == cell_idx]
+        for neighbor_idx in neighbors:
+            pruned_adjacency[cell_idx, neighbor_idx] = 0
+            pruned_adjacency[neighbor_idx, cell_idx] = 0
 
+    # 确保矩阵保持稀疏格式
+    pruned_adjacency.eliminate_zeros()
 
+    # 保存异常细胞信息到anndata对象
+    adata.obs['is_network_outlier'] = False
+    adata.obs.loc[adata.obs.index[outlier_cell_indices], 'is_network_outlier'] = True
 
-
-
-
-
-
-
-
+    return pruned_adjacency, outlier_cell_indices
 
 
 
